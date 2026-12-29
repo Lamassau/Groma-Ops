@@ -1,0 +1,40 @@
+name: Install verified Groma release
+description: Install toolkit/bin/groma-deploy from a checksummed Groma release and verify its revision
+inputs:
+  ref:
+    description: Stable version or commit SHA; empty means the version in groma-version, next to this file
+    default: ''
+  allow-development-build:
+    description: Accept a build of a commit on Groma's develop branch (dev only)
+    default: 'false'
+  checksum:
+    description: Optional archive checksum from an earlier job
+    default: ''
+  config:
+    description: The checked-out app's groma.yaml, relative to the workspace
+    default: app/groma.yaml
+  token:
+    description: GitHub API token that can read Groma's releases
+    required: true
+outputs:
+  revision:
+    description: Exact source revision installed
+    value: ${{ steps.install.outputs.revision }}
+  checksum:
+    description: Verified archive SHA-256
+    value: ${{ steps.install.outputs.checksum }}
+  services:
+    description: Comma-separated release.services from groma.yaml; empty when the app releases as a whole
+    value: ${{ steps.install.outputs.services }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GROMA_REF: ${{ inputs.ref }}
+        GROMA_CONFIG: ${{ github.workspace }}/${{ inputs.config }}
+        ALLOW_DEVELOPMENT_BUILD: ${{ inputs.allow-development-build }}
+        EXPECTED_CHECKSUM: ${{ inputs.checksum }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh"

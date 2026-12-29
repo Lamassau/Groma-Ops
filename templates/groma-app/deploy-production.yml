@@ -1,0 +1,54 @@
+# Managed by Groma from Lamassau/Groma-Ops. Only main may dispatch a promotion or rollback.
+name: Production
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [promote, rollback]
+        required: true
+permissions:
+  contents: read
+jobs:
+  promote:
+    if: github.event_name == 'push' || (github.ref == 'refs/heads/main' && inputs.operation == 'promote')
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    uses: Lamassau/Groma-Ops/.github/workflows/reusable-groma-promote.yml@v1
+    with:
+      from: ${{ vars.GROMA_PROMOTE_FROM || 'dev' }}
+      to: production
+      from-target: "${{ vars.GROMA_PROMOTE_FROM == 'staging' && vars.GROMA_STAGING_TARGET || vars.GROMA_DEV_TARGET || '__GROMA_DEV_TARGET__' }}"
+      to-target: "${{ vars.GROMA_PRODUCTION_TARGET }}"
+      config-path: groma.yaml
+      groma-ref: ${{ vars.GROMA_STABLE_REF }}
+      require-branch: main
+      image-tags: production prod-release
+    secrets:
+      SOURCE_SSH_PRIVATE_KEY: ${{ secrets.GROMA_SOURCE_SSH_KEY }}
+      SOURCE_KUBECONFIG: ${{ secrets.GROMA_SOURCE_KUBECONFIG }}
+      SSH_PRIVATE_KEY: ${{ secrets.GROMA_PRODUCTION_PLAN_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+      KUBECONFIG: ${{ secrets.GROMA_PRODUCTION_PLAN_KUBECONFIG }}
+      GROMA_TOKEN: ${{ secrets.GROMA_TOKEN }}
+  rollback:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'rollback'
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    uses: Lamassau/Groma-Ops/.github/workflows/reusable-groma-deploy.yml@v1
+    with:
+      environment: production
+      overlay: production
+      expected-target: "${{ vars.GROMA_PRODUCTION_TARGET }}"
+      config-path: groma.yaml
+      groma-ref: ${{ vars.GROMA_STABLE_REF }}
+      rollback: true
+    secrets:
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+      GROMA_TOKEN: ${{ secrets.GROMA_TOKEN }}
