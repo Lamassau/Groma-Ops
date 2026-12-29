@@ -1,0 +1,699 @@
+name: Reusable Groma build and deploy
+# With rollback: true it puts back the previous release instead (see the rollback job).
+# Kept in Lamassau/Groma-Ops. It installs a verified Groma release
+# and calls `groma-deploy internal-ci`; keep it in step with that command's inputs.
+on:
+  workflow_call:
+    outputs:
+      matrix:
+        description: Validated application inventory
+        value: ${{ jobs.validate.outputs.matrix }}
+      selected:
+        description: Application services selected for publication
+        value: ${{ jobs.validate.outputs.selected }}
+    inputs:
+      deploy-published:
+        description: Verify the complete published develop SHA against GHCR and deploy without building
+        type: boolean
+        default: false
+      environment:
+        description: dev, staging or production; production must have required reviewers
+        required: true
+        type: string
+      expected-target:
+        description: Exact user@host (Compose) or Kubernetes context matching the effective GROMa config
+        required: true
+        type: string
+      groma-ref:
+        description: Stable Groma version or commit SHA; empty uses the version in the install-groma action
+        type: string
+        default: ''
+      config-path:
+        type: string
+        default: groma.yaml
+      overlay:
+        description: Optional environment name (config/NAME.yaml)
+        type: string
+        default: ''
+      build:
+        description: Build and push images. false deploys the committed deploy/locks/<env>.yaml (see groma promote)
+        type: boolean
+        default: false
+      services:
+        description: Optional JSON build definitions. Empty uses services.<name>.build from groma.yaml, else builds web from ./Dockerfile
+        type: string
+        default: ''
+      require-branch:
+        description: Optional branch, such as develop, that the commit being deployed must be on (a dev-* tag on a develop commit)
+        type: string
+        default: ''
+      image-tags:
+        description: Optional extra GHCR tags for built images, space-separated (such as dev); a git tag that triggered the run is added too
+        type: string
+        default: ''
+      allow-risky:
+        description: Deploy a plan that removes a service or changes storage without asking (dev only; staging and production promote with a reviewer's approval)
+        type: boolean
+        default: false
+      rollback:
+        description: Instead of deploying, put back the release the environment ran before its current one (the application release, never database contents)
+        type: boolean
+        default: false
+    secrets:
+      GROMA_TOKEN:
+        description: Read-only access to the Groma repository, whose releases these workflows install
+        required: false
+      GROMA_VAULT_TOKEN:
+        description: Environment-scoped read-only access to the encrypted vault repository
+        required: false
+      GROMA_VAULT_PASSWORD:
+        required: false
+      GROMA_VAULT_PASSWORD_FILE_B64:
+        required: false
+      GROMA_VAULT_KEY_FILE_B64:
+        required: false
+      GROMA_VAULT_B64:
+        description: Optional encrypted KDBX file, encoded as base64 instead of a repository
+        required: false
+      BWS_ACCESS_TOKEN:
+        required: false
+      SSH_PRIVATE_KEY:
+        required: false
+      SSH_KNOWN_HOSTS:
+        required: false
+      KUBECONFIG:
+        description: Kubeconfig for target kubernetes; its context must match expected-target
+        required: false
+      BUILD_SECRETS:
+        description: Optional JSON object mapping requested BuildKit secret IDs to values
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: groma-${{ github.repository }}-${{ inputs.expected-target }}-${{ inputs.environment }}-${{ inputs.config-path }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.rollback
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.mode.outputs.reuse }}
+      registry: ${{ steps.mode.outputs.registry }}
+      publish: ${{ steps.mode.outputs.publish }}
+      only: ${{ steps.mode.outputs.only }}
+      matrix: ${{ steps.contract.outputs.matrix }}
+      selected: ${{ steps.delta.outputs.selected }}
+      project: ${{ steps.contract.outputs.project }}
+      toolkit_ref: ${{ steps.groma.outputs.revision }}
+      toolkit_checksum: ${{ steps.groma.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: ${{ github.ref == 'refs/heads/develop' && '0' || '1' }}
+          persist-credentials: false
+      - name: Install verified groma-deploy
+        id: groma
+        uses: Lamassau/Groma-Ops/.github/actions/install-groma@625707f6534ebeb7b464f3417a46aefe2f94a969
+        with:
+          ref: ${{ inputs.groma-ref }}
+          allow-development-build: ${{ inputs.environment == 'dev' }}
+          token: ${{ secrets.GROMA_TOKEN || github.token }}
+      - name: Require the commit on the release branch
+        if: inputs.require-branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.require-branch }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]
+          # "behind" or "identical": the commit is already part of the branch.
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$BRANCH...$SHA" --jq .status)"
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error::$GITHUB_REF_NAME ($SHA) is not on $BRANCH; tag a commit on $BRANCH"; exit 1
+          fi
+      - name: Validate publication handoff
+        if: inputs.deploy-published
+        env:
+          ALLOWED: ${{ inputs.build && inputs.environment == 'dev' && inputs.overlay == 'dev' && inputs.require-branch == 'develop' && github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.groma.outputs.services != '' }}
+        run: test "$ALLOWED" = true
+      - name: Select dev image source
+        id: mode
+        if: inputs.environment == 'dev' && inputs.build && inputs.require-branch == 'develop' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/dev-'))
+        env:
+          DEPLOY_PUBLISHED: ${{ inputs.deploy-published }}
+          RELEASE_SERVICES: ${{ steps.groma.outputs.services }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_SERVICES" ]]; then
+            echo 'registry=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_NAME" != dev-latest-* && "$GITHUB_REF_NAME" != dev-reuse-* ]]; then
+            exit 0
+          fi
+          case "$GITHUB_REF_NAME" in
+            develop)
+              if [[ "$DEPLOY_PUBLISHED" == true ]]; then
+                echo 'reuse=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'only=true' >> "$GITHUB_OUTPUT"
+              fi ;;
+            dev-inventory-*)
+              [[ "$GITHUB_REF_NAME" =~ ^dev-inventory-${GITHUB_SHA}-[0-9]+$ ]]
+              echo 'reuse=true' >> "$GITHUB_OUTPUT" ;;
+            dev-publish-latest-*)
+              [[ "$GITHUB_REF_NAME" == "dev-publish-latest-$GITHUB_SHA" ]]
+              echo 'only=true' >> "$GITHUB_OUTPUT"
+              echo 'reuse=true' >> "$GITHUB_OUTPUT"
+              echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+            dev-latest-"$GITHUB_SHA"-*)
+              # Distinct tags allow repeated deployment of one immutable publication.
+              [[ "$GITHUB_REF_NAME" =~ ^dev-latest-${GITHUB_SHA}-[0-9]+-[0-9]+(-full)?$ ]]
+              echo 'reuse=true' >> "$GITHUB_OUTPUT" ;;
+            dev-latest-*|dev-reuse-*)
+              [[ "$GITHUB_REF_NAME" == "dev-reuse-$GITHUB_SHA" || "$GITHUB_REF_NAME" == "dev-latest-$GITHUB_SHA" ]]
+              echo 'reuse=true' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'reuse=true' >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Keep risky changes behind a review outside dev
+        if: inputs.allow-risky && (inputs.environment == 'production' || inputs.environment == 'prod' || startsWith(inputs.environment, 'stag'))
+        run: |
+          echo "::error::allow-risky is for dev; staging and production promote with a reviewer's approval"; exit 1
+      - name: Require reviewed production images
+        if: (inputs.environment == 'production' || inputs.environment == 'prod') && inputs.build
+        run: |
+          echo "::error::Production deploys pinned reviewed images; build in dev"; exit 1
+      - name: Validate typed environment configuration
+        working-directory: app
+        env:
+          DEPLOYMENT_ENVIRONMENT: ${{ inputs.environment }}
+        run: ../toolkit/bin/groma-deploy config validate --env "$DEPLOYMENT_ENVIRONMENT"
+      - name: Validate build definitions and target
+        id: contract
+        run: |
+          export GROMA_INPUT="$(jq -c --arg ref "$GROMA_TOOLKIT_REF" '.["groma-ref"]=$ref' <<< "$GROMA_INPUT")"
+          toolkit/bin/groma-deploy internal-ci contract
+        env:
+          APP_ROOT: ${{ github.workspace }}/app
+          GROMA_TOOLKIT_REF: ${{ steps.groma.outputs.revision }}
+          GROMA_INFRASTRUCTURE: ${{ vars.GROMA_INFRASTRUCTURE }}
+          GROMA_INPUT: ${{ toJSON(inputs) }}
+      - name: Select affected service builds
+        id: delta
+        if: github.ref == 'refs/heads/develop' && steps.mode.outputs.registry == 'true' && !inputs.deploy-published
+        uses: Lamassau/Groma-Ops/.github/actions/services@625707f6534ebeb7b464f3417a46aefe2f94a969
+        env:
+          MATRIX: ${{ steps.contract.outputs.matrix }}
+        with:
+          operation: plan
+      - name: Require production approval policy
+        if: inputs.environment == 'production' || inputs.environment == 'prod'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/$DEPLOYMENT_ENVIRONMENT" | jq -e '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))' >/dev/null
+  build:
+    needs: validate
+    if: inputs.build && needs.validate.outputs.reuse != 'true' && needs.validate.outputs.selected != '[]'
+    runs-on: ${{ matrix.platformsText == 'linux/arm64' && 'ubuntu-24.04-arm' || needs.validate.outputs.registry == 'true' && 'ubuntu-24.04' || (github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.validate.outputs.selected || needs.validate.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+      - name: Detect native image preparation
+        id: native
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+          PLATFORMS: ${{ matrix.platformsText }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORMS:$RUNNER_ARCH" in
+            linux/amd64:X64|linux/arm64:ARM64) ;;
+            *) echo "::error::Set build.platforms to one native target per service"; exit 1 ;;
+          esac
+          hook="app/scripts/groma-build/$SERVICE.sh"
+          if [[ -f "$hook" ]]; then
+            [[ "$PLATFORMS" == linux/amd64 ]] || { echo "::error::Native image preparation requires linux/amd64 on this runner"; exit 1; }
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.native.outputs.enabled == 'true'
+        with:
+          node-version: '24'
+      - name: Prepare native base image
+        if: steps.native.outputs.enabled == 'true'
+        working-directory: app
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: bash "scripts/groma-build/$SERVICE.sh"
+      - uses: docker/setup-buildx-action@v3
+        id: buildx
+        if: runner.environment == 'github-hosted' && steps.native.outputs.enabled != 'true'
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare BuildKit secret files
+        id: build-secrets
+        shell: bash
+        env:
+          REQUESTED: ${{ toJSON(matrix.secrets) }}
+          BUNDLE: ${{ secrets.BUILD_SECRETS }}
+        run: |
+          set -euo pipefail
+          bundle="${BUNDLE:-}"
+          [ -n "$bundle" ] || bundle='{}'
+          dir="$RUNNER_TEMP/groma-build-secrets-${{ matrix.service }}"
+          install -d -m 700 "$dir"
+          export SECRET_DIR="$dir"
+          printf '%s' "$REQUESTED" | jq -e 'type == "array" and all(.[]; type == "string" and test("^[A-Za-z_][A-Za-z0-9_.-]{0,79}$"))' >/dev/null
+          printf 'files<<GROMA_EOF\n' >> "$GITHUB_OUTPUT"
+          while IFS= read -r id; do
+            printf '%s' "$bundle" | jq -ejr --arg id "$id" '.[$id] | select(type == "string" and length > 0)' > "$SECRET_DIR/$id"
+            chmod 600 "$SECRET_DIR/$id"
+            printf '%s=%s/%s\n' "$id" "$SECRET_DIR" "$id" >> "$GITHUB_OUTPUT"
+          done < <(printf '%s' "$REQUESTED" | jq -r '.[]')
+          printf 'GROMA_EOF\n' >> "$GITHUB_OUTPUT"
+      - name: Image coordinates
+        id: coordinates
+        env:
+          SERVICE: ${{ matrix.service }}
+          EXTRA_TAGS: ${{ github.ref != 'refs/heads/develop' && inputs.image-tags || '' }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-${SERVICE}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          # The commit, the extra tags (such as dev) and the git tag that started the run.
+          tags=("$GITHUB_SHA")
+          read -ra extra <<< "$EXTRA_TAGS"
+          tags+=("${extra[@]}")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tags+=("$GITHUB_REF_NAME"); fi
+          {
+            echo "tags<<GROMA_EOF"
+            for tag in "${tags[@]}"; do
+              [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::invalid image tag $tag"; exit 1; }
+              echo "$image:$tag"
+            done
+            echo "GROMA_EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Reuse backend dependency layers across services
+        if: runner.environment == 'github-hosted' && steps.native.outputs.enabled != 'true' && startsWith(matrix.dockerfile, 'backends/')
+        id: layers
+        env:
+          CONTEXT: ${{ matrix.context }}
+        run: |
+          set -euo pipefail
+          scope="backend-$RUNNER_ARCH-$(printf %s "$CONTEXT" | sha256sum | cut -c1-16)"
+          echo "from=type=gha,scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "to=type=gha,scope=$scope,mode=max,ignore-error=true,timeout=2m" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        if: runner.environment == 'github-hosted'
+        id: hosted-image
+        with:
+          cache-from: ${{ steps.layers.outputs.from }}
+          cache-to: ${{ steps.layers.outputs.to }}
+          builder: ${{ steps.native.outputs.enabled == 'true' && 'default' || steps.buildx.outputs.name }}
+          context: app/${{ matrix.context }}
+          file: app/${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.buildArgsText }}
+          platforms: ${{ matrix.platformsText }}
+          secret-files: ${{ steps.build-secrets.outputs.files }}
+          push: true
+          tags: ${{ steps.coordinates.outputs.tags }}
+          # Promotion to staging and production checks this commit is on main.
+          labels: |
+            org.opencontainers.image.version=${{ matrix.version || github.sha }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Build and publish the native image with Podman
+        if: runner.environment == 'self-hosted'
+        id: image
+        shell: bash
+        env:
+          CONTEXT: app/${{ matrix.context }}
+          FILE: app/${{ matrix.dockerfile }}
+          TARGET: ${{ matrix.target }}
+          BUILD_ARGS: ${{ matrix.buildArgsText }}
+          SECRET_FILES: ${{ steps.build-secrets.outputs.files }}
+          TAGS: ${{ steps.coordinates.outputs.tags }}
+        run: |
+          set -euo pipefail
+          opts=(--format docker --file "$FILE" --platform linux/amd64)
+          [[ -z "$TARGET" ]] || opts+=(--target "$TARGET")
+          while IFS= read -r arg; do
+            [[ -z "$arg" ]] || opts+=(--build-arg "$arg")
+          done <<< "$BUILD_ARGS"
+          while IFS= read -r pair; do
+            [[ -z "$pair" ]] || opts+=(--secret "id=${pair%%=*},src=${pair#*=}")
+          done <<< "$SECRET_FILES"
+          mapfile -t tags <<< "$TAGS"
+          test -n "${tags[0]}"
+          podman build "${opts[@]}" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "${tags[0]}" "$CONTEXT"
+          for tag in "${tags[@]}"; do
+            podman push --digestfile "$RUNNER_TEMP/digest" "${tags[0]}" "docker://$tag"
+          done
+          echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
+      - name: Remove BuildKit secret files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/groma-build-secrets-${{ matrix.service }}"
+      - name: Record immutable image
+        env:
+          SERVICE: ${{ matrix.service }}
+          IMAGE: ${{ steps.coordinates.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest || steps.hosted-image.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          mkdir -p image-records
+          jq -n --arg service "$SERVICE" --arg image "$IMAGE@$DIGEST" '{service:$service,image:$image}' > "image-records/$SERVICE.json"
+      - uses: actions/upload-artifact@v4
+        if: needs.validate.outputs.registry != 'true'
+        with:
+          name: groma-image-${{ inputs.environment }}-${{ needs.validate.outputs.project }}-${{ matrix.service }}
+          path: image-records/*.json
+          retention-days: 1
+  publish-latest:
+    needs: [validate, build]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.publish == 'true' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.validate.outputs.only == 'true')) }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish verified manifests to latest
+        env:
+          MATRIX: ${{ needs.validate.outputs.matrix }}
+          GH_TOKEN: ${{ github.token }}
+          ONLY: ${{ needs.validate.outputs.only }}
+        run: |
+          set -euo pipefail
+          source_tag="$GITHUB_REF_NAME"
+          if [[ "$ONLY" == true ]]; then source_tag="dev-groma-${GITHUB_SHA:0:12}"; fi
+          digest_of() {
+            docker buildx imagetools inspect "$1" | awk '$1=="Digest:" {print $2}'
+          }
+          services=$(jq -er 'select(type=="array" and length>0) | .[].service' <<< "$MATRIX")
+          declare -A images
+          while IFS= read -r service; do
+            [[ "$service" =~ ^[a-z0-9][a-z0-9._-]*$ ]]
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$service"
+            digest=$(digest_of "$image:$GITHUB_SHA")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            release=$(digest_of "$image:$source_tag")
+            [[ "$digest" == "$release" ]] || { echo "::error::$service release digest mismatch"; exit 1; }
+            images[$image]=$digest
+          done <<< "$services"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::Refusing to overwrite latest from an older commit"; exit 1; }
+          for image in "${!images[@]}"; do
+            digest=${images[$image]}
+            docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@$digest"
+            published=$(digest_of "$image:latest")
+            [[ "$published" == "$digest" ]] || exit 1
+            echo "$image:latest @ $digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+  deploy:
+    needs: [validate, build, publish-latest]
+    if: >-
+      ${{ !cancelled() && !inputs.rollback && needs.validate.result == 'success' &&
+          needs.validate.outputs.only != 'true' &&
+          (needs.validate.outputs.publish != 'true' || needs.publish-latest.result == 'success') &&
+          (needs.build.result == 'success' || (needs.build.result == 'skipped' && (!inputs.build || needs.validate.outputs.reuse == 'true'))) }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+      - name: Install verified groma-deploy
+        id: groma
+        uses: Lamassau/Groma-Ops/.github/actions/install-groma@625707f6534ebeb7b464f3417a46aefe2f94a969
+        with:
+          ref: ${{ needs.validate.outputs.toolkit_ref }}
+          allow-development-build: ${{ inputs.environment == 'dev' }}
+          token: ${{ secrets.GROMA_TOKEN || github.token }}
+          checksum: ${{ needs.validate.outputs.toolkit_checksum }}
+      - uses: docker/login-action@v3
+        if: needs.validate.outputs.registry == 'true' || needs.validate.outputs.reuse == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Ignore superseded development releases
+        if: inputs.deploy-published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/develop" --jq .sha)" = "$GITHUB_SHA"
+      - name: Pin existing dev images from the tagged commit
+        if: "!startsWith(github.ref, 'refs/tags/dev-inventory-') && (needs.validate.outputs.registry == 'true' || needs.validate.outputs.reuse == 'true')"
+        env:
+          MATRIX: ${{ needs.validate.outputs.matrix }}
+          REGISTRY: ${{ needs.validate.outputs.registry }}
+        run: |
+          set -euo pipefail
+          services=$(jq -er 'select(type=="array" and length>0) | .[].service' <<< "$MATRIX")
+          source_tag="dev-groma-${GITHUB_SHA:0:12}"
+          if [[ "$REGISTRY" == true || "$GITHUB_REF_NAME" == dev-latest-* ]]; then
+            source_tag=latest
+          fi
+          mkdir image-records
+          while IFS= read -r service; do
+            [[ "$service" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || exit 1
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$service"
+            digest=$(docker buildx imagetools inspect "$image:$GITHUB_SHA" | awk '$1=="Digest:" {print $2;}')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+            release=$(docker buildx imagetools inspect "$image:$source_tag" | awk '$1=="Digest:" {print $2;}')
+            if [[ "$release" != "$digest" ]]; then
+              echo "::error::$image:$source_tag does not match commit $GITHUB_SHA"
+              exit 1
+            fi
+            jq -n --arg service "$service" --arg image "$image@$digest" '{service:$service,image:$image}' > "image-records/$service.json"
+          done <<< "$services"
+      - uses: actions/download-artifact@v4
+        if: inputs.build && needs.validate.outputs.registry != 'true' && needs.validate.outputs.reuse != 'true'
+        with:
+          pattern: groma-image-${{ inputs.environment }}-${{ needs.validate.outputs.project }}-*
+          path: image-records
+          merge-multiple: true
+      - name: Recheck production approval policy
+        if: inputs.environment == 'production' || inputs.environment == 'prod'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/$DEPLOYMENT_ENVIRONMENT" | jq -e '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))' >/dev/null
+      - name: Retrieve encrypted environment vault
+        if: vars.GROMA_VAULT_REPOSITORY != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.GROMA_VAULT_REPOSITORY }}
+          ref: ${{ vars.GROMA_VAULT_REF || 'main' }}
+          path: encrypted-vault
+          token: ${{ secrets.GROMA_VAULT_TOKEN }}
+          persist-credentials: false
+      - name: Prepare private KeePassXC file inputs
+        shell: bash
+        env:
+          VAULT_REPOSITORY: ${{ vars.GROMA_VAULT_REPOSITORY }}
+          VAULT_FILE: ${{ vars.GROMA_VAULT_FILE || (startsWith(inputs.environment, 'dev') && 'ideas-dev.kdbx' || startsWith(inputs.environment, 'stage') && 'ideas-stage.kdbx' || format('ideas-{0}.kdbx', inputs.environment)) }}
+          VAULT_B64: ${{ secrets.GROMA_VAULT_B64 }}
+          KEY_B64: ${{ secrets.GROMA_VAULT_KEY_FILE_B64 }}
+          PASSWORD_FILE_B64: ${{ secrets.GROMA_VAULT_PASSWORD_FILE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/groma-vault-inputs"
+          install -d -m 700 "$dir"
+          if [[ -n "$VAULT_REPOSITORY" && -n "$VAULT_B64" ]]; then
+            echo "::error::Choose exactly one encrypted vault source"; exit 1
+          fi
+          if [[ -n "$VAULT_REPOSITORY" ]]; then
+            root="$(realpath "$GITHUB_WORKSPACE/encrypted-vault")"
+            path="$(realpath -e "$root/$VAULT_FILE")"
+            [[ "$path" == "$root/"* && "$path" == *.kdbx && -f "$path" ]]
+            install -m 600 "$path" "$dir/vault.kdbx"
+          elif [[ -n "$VAULT_B64" ]]; then
+            printf '%s' "$VAULT_B64" | base64 --decode > "$dir/vault.kdbx"
+          fi
+          if [[ -s "$dir/vault.kdbx" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq keepassxc
+            echo "GROMA_VAULT_PATH=$dir/vault.kdbx" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$KEY_B64" ]]; then
+            printf '%s' "$KEY_B64" | base64 --decode > "$dir/vault.keyx"
+            test -s "$dir/vault.keyx"
+            echo "GROMA_VAULT_KEY_FILE=$dir/vault.keyx" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$PASSWORD_FILE_B64" ]]; then
+            printf '%s' "$PASSWORD_FILE_B64" | base64 --decode > "$dir/password"
+            test -s "$dir/password"
+            echo "GROMA_VAULT_PASSWORD_FILE=$dir/password" >> "$GITHUB_ENV"
+          fi
+      - name: Install reviewed Bitwarden CLI
+        if: vars.BWS_VERSION != ''
+        shell: bash
+        env:
+          BWS_VERSION: ${{ vars.BWS_VERSION }}
+          BWS_SHA256: ${{ vars.BWS_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ "$BWS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BWS_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]
+          dir="$RUNNER_TEMP/groma-bws"
+          install -d -m 700 "$dir"
+          curl --fail --silent --show-error --location --proto '=https' "https://github.com/bitwarden/sdk/releases/download/bws-v$BWS_VERSION/bws-x86_64-unknown-linux-gnu-$BWS_VERSION.zip" -o "$dir/bws.zip"
+          printf '%s  %s\n' "$BWS_SHA256" "$dir/bws.zip" | sha256sum -c -
+          unzip -q "$dir/bws.zip" -d "$dir"
+          test -x "$dir/bws"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Deploy pinned images and verify public endpoints
+        uses: Lamassau/Groma-Ops/.github/actions/runtime@625707f6534ebeb7b464f3417a46aefe2f94a969
+        with:
+          operation: ${{ startsWith(github.ref, 'refs/tags/dev-inventory-') && 'inventory' || 'deploy' }}
+          services: ${{ steps.groma.outputs.services }}
+        env:
+          APP_ROOT: ${{ github.workspace }}/app
+          IMAGE_DIRECTORY: ${{ github.workspace }}/image-records
+          GROMA_VAULT_PASSWORD: ${{ secrets.GROMA_VAULT_PASSWORD }}
+          BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+          ENKI_URL: ${{ vars.ENKI_URL }}
+          ENKI_OVERRIDES: ${{ vars.ENKI_OVERRIDES }}
+          GROMA_SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          GROMA_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          GROMA_KUBECONFIG: ${{ secrets.KUBECONFIG }}
+          GROMA_TOOLKIT_REF: ${{ steps.groma.outputs.revision }}
+          GROMA_INFRASTRUCTURE: ${{ vars.GROMA_INFRASTRUCTURE }}
+          GROMA_INPUT: ${{ toJSON(inputs) }}
+      - name: Remove temporary vault inputs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/groma-vault-inputs" "$GITHUB_WORKSPACE/encrypted-vault"
+  rollback:
+    # Run by hand: the caller passes rollback: true from its workflow_dispatch.
+    if: inputs.rollback
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+      - name: Install verified groma-deploy
+        id: groma
+        uses: Lamassau/Groma-Ops/.github/actions/install-groma@625707f6534ebeb7b464f3417a46aefe2f94a969
+        with:
+          ref: ${{ inputs.groma-ref }}
+          allow-development-build: ${{ inputs.environment == 'dev' }}
+          token: ${{ secrets.GROMA_TOKEN || github.token }}
+      - name: Recheck production approval policy
+        if: inputs.environment == 'production' || inputs.environment == 'prod'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/$DEPLOYMENT_ENVIRONMENT" | jq -e '.protection_rules | any(.type == "required_reviewers" and (.reviewers | length > 0))' >/dev/null
+      - name: Retrieve encrypted environment vault
+        if: vars.GROMA_VAULT_REPOSITORY != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.GROMA_VAULT_REPOSITORY }}
+          ref: ${{ vars.GROMA_VAULT_REF || 'main' }}
+          path: encrypted-vault
+          token: ${{ secrets.GROMA_VAULT_TOKEN }}
+          persist-credentials: false
+      - name: Prepare private KeePassXC file inputs
+        shell: bash
+        env:
+          VAULT_REPOSITORY: ${{ vars.GROMA_VAULT_REPOSITORY }}
+          VAULT_FILE: ${{ vars.GROMA_VAULT_FILE || (startsWith(inputs.environment, 'dev') && 'ideas-dev.kdbx' || startsWith(inputs.environment, 'stage') && 'ideas-stage.kdbx' || format('ideas-{0}.kdbx', inputs.environment)) }}
+          VAULT_B64: ${{ secrets.GROMA_VAULT_B64 }}
+          KEY_B64: ${{ secrets.GROMA_VAULT_KEY_FILE_B64 }}
+          PASSWORD_FILE_B64: ${{ secrets.GROMA_VAULT_PASSWORD_FILE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/groma-vault-inputs"
+          install -d -m 700 "$dir"
+          if [[ -n "$VAULT_REPOSITORY" && -n "$VAULT_B64" ]]; then
+            echo "::error::Choose exactly one encrypted vault source"; exit 1
+          fi
+          if [[ -n "$VAULT_REPOSITORY" ]]; then
+            root="$(realpath "$GITHUB_WORKSPACE/encrypted-vault")"
+            path="$(realpath -e "$root/$VAULT_FILE")"
+            [[ "$path" == "$root/"* && "$path" == *.kdbx && -f "$path" ]]
+            install -m 600 "$path" "$dir/vault.kdbx"
+          elif [[ -n "$VAULT_B64" ]]; then
+            printf '%s' "$VAULT_B64" | base64 --decode > "$dir/vault.kdbx"
+          fi
+          if [[ -s "$dir/vault.kdbx" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq keepassxc
+            echo "GROMA_VAULT_PATH=$dir/vault.kdbx" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$KEY_B64" ]]; then
+            printf '%s' "$KEY_B64" | base64 --decode > "$dir/vault.keyx"
+            test -s "$dir/vault.keyx"
+            echo "GROMA_VAULT_KEY_FILE=$dir/vault.keyx" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$PASSWORD_FILE_B64" ]]; then
+            printf '%s' "$PASSWORD_FILE_B64" | base64 --decode > "$dir/password"
+            test -s "$dir/password"
+            echo "GROMA_VAULT_PASSWORD_FILE=$dir/password" >> "$GITHUB_ENV"
+          fi
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Roll back and verify public endpoints
+        uses: Lamassau/Groma-Ops/.github/actions/runtime@625707f6534ebeb7b464f3417a46aefe2f94a969
+        with:
+          operation: rollback
+          services: ${{ steps.groma.outputs.services }}
+        env:
+          APP_ROOT: ${{ github.workspace }}/app
+          GROMA_VAULT_PASSWORD: ${{ secrets.GROMA_VAULT_PASSWORD }}
+          GROMA_SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          GROMA_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          GROMA_KUBECONFIG: ${{ secrets.KUBECONFIG }}
+          GROMA_TOOLKIT_REF: ${{ steps.groma.outputs.revision }}
+          GROMA_INFRASTRUCTURE: ${{ vars.GROMA_INFRASTRUCTURE }}
+          GROMA_INPUT: ${{ toJSON(inputs) }}
+      - name: Remove temporary vault inputs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/groma-vault-inputs" "$GITHUB_WORKSPACE/encrypted-vault"

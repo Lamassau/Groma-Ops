@@ -1,0 +1,171 @@
+name: Reusable PR image builds
+
+on:
+  workflow_call:
+    inputs:
+      base_branch:
+        required: false
+        type: string
+        default: develop
+      release_script_path:
+        required: false
+        type: string
+        default: .github/release/release.py
+      matrix_json:
+        required: true
+        type: string
+      pr_number:
+        required: false
+        type: string
+        default: ""
+
+      release_policy_tests:
+        required: false
+        type: boolean
+        default: false
+      record_build_proof:
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  plan:
+    name: Build plan
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      pr: ${{ steps.plan.outputs.pr }}
+      head: ${{ steps.plan.outputs.head }}
+      base: ${{ steps.plan.outputs.base }}
+      draft: ${{ steps.plan.outputs.draft }}
+    steps:
+      - name: Use local worktree
+        if: env.ACT == 'true'
+        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        if: env.ACT != 'true'
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/merge', inputs.pr_number) || github.ref }}
+      - name: Test release policy and artifact validation
+        if: inputs.release_policy_tests
+        run: python3 -m unittest discover -s .github/release -p 'test_*.py'
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: python3 "${{ inputs.release_script_path }}" plan
+  publish:
+    name: Build ${{ matrix.component.image }} (${{ matrix.arch }}) [ghcr:${{ needs.plan.outputs.pr }}:${{ needs.plan.outputs.head }}]
+    if: needs.plan.outputs.build == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs:
+      - plan
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04') }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(vars.GROMA_PR_ARM64 == 'true' && '["amd64","arm64"]' || '["amd64"]') }}
+        component: ${{ fromJSON(inputs.matrix_json) }}
+    steps:
+      - name: Use local worktree
+        if: env.ACT == 'true'
+        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        if: env.ACT != 'true'
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/merge', inputs.pr_number) || github.ref }}
+      - name: Record source tree and image provenance
+        env:
+          PR_NUMBER: ${{ needs.plan.outputs.pr }}
+          PR_HEAD: ${{ needs.plan.outputs.head }}
+          PR_BASE: ${{ needs.plan.outputs.base }}
+        run: |-
+          python3 "${{ inputs.release_script_path }}" proof --image "${{ matrix.component.image }}" --arch "${{ matrix.arch }}"
+          mv proof.json "$RUNNER_TEMP/proof.json"
+      - name: Build image with Podman
+        shell: bash
+        env:
+          FILE: ${{ matrix.component.dockerfile }}
+          TARGET: ${{ matrix.component.target }}
+          PLATFORM: linux/${{ matrix.arch }}
+          CONTEXT: ${{ matrix.component.context }}
+          IMAGE: local/${{ matrix.component.image }}:pr-${{ needs.plan.outputs.pr }}-${{ matrix.arch }}
+          BUILD_ARGS: ${{ matrix.component.build_args }}
+          LABELS: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=0.0.0-pr.${{ needs.plan.outputs.pr }}
+            org.opencontainers.image.created=${{ github.event.repository.updated_at }}
+            org.opencontainers.image.title=${{ matrix.component.image }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          target_opts=()
+          [[ -z "$TARGET" ]] || target_opts+=(--target "$TARGET")
+          opts=()
+          while IFS= read -r value; do
+            [[ -z "$value" ]] || opts+=(--build-arg "$value")
+          done <<< "$BUILD_ARGS"
+          while IFS= read -r value; do
+            [[ -z "$value" ]] || opts+=(--label "$value")
+          done <<< "$LABELS"
+          opts+=(--label "io.lamassau.proof=$(jq -c . "$RUNNER_TEMP/proof.json")"
+                 --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
+                 --label "io.lamassau.run=$GITHUB_RUN_ID")
+          podman build --format docker -f "$FILE" "${target_opts[@]}" --platform "$PLATFORM" "${opts[@]}" -t "$IMAGE" "$CONTEXT"
+      - name: Push native candidate to GHCR
+        if: env.ACT != 'true'
+        shell: bash
+        env:
+          PR: ${{ needs.plan.outputs.pr }}
+          TOKEN: ${{ github.token }}
+          SERVICE: ${{ matrix.component.image }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: local/${{ matrix.component.image }}:pr-${{ needs.plan.outputs.pr }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          auth=$(mktemp -d)
+          trap 'rm -rf "$auth"' EXIT
+          printf '%s' "$TOKEN" | podman login --authfile "$auth/auth.json" -u "$GITHUB_ACTOR" --password-stdin ghcr.io
+          ref="ghcr.io/${GITHUB_REPOSITORY,,}-ci/$SERVICE:run-$GITHUB_RUN_ID-$ARCH-pr-$PR"
+          podman push --authfile "$auth/auth.json" --digestfile "$auth/digest" "$IMAGE" "docker://$ref"
+          echo "$ref @ $(cat "$auth/digest")" >> "$GITHUB_STEP_SUMMARY"
+  gate:
+    name: Image build result
+    if: ${{ always() }}
+    needs:
+      - plan
+      - publish
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Require every selected image build
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ needs.plan.outputs.head }}
+        run: |-
+          python3 - <<'PY'
+          import json, os, subprocess
+          needs = json.loads(os.environ['RESULTS'])
+          ready = needs['plan']['result'] == 'success' and all(v['result'] == ('success' if needs['plan']['outputs']['build'] == 'true' else 'skipped') for k,v in needs.items() if k != 'plan')
+          draft = needs['plan'].get('outputs', {}).get('draft') == 'true'
+          head = os.environ['PR_HEAD']
+          if head and os.environ.get('ACT') != 'true':
+              subprocess.run(['gh','api',f'repos/{os.environ["GITHUB_REPOSITORY"]}/statuses/{head}','--method','POST','-f','context=PR build','-f',f'state={"pending" if draft else "success" if ready else "failure"}','-f','description=Native image build gate; release metadata reuses prior images'],check=True)
+          if not ready: raise SystemExit('One or more required image builds failed')
+          PY
