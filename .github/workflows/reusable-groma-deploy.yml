@@ -95,7 +95,7 @@ concurrency:
 jobs:
   validate:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.rollback
-    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners-linux'))) && 'lamassau-runners-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -220,7 +220,7 @@ jobs:
   build:
     needs: validate
     if: inputs.build && needs.validate.outputs.reuse != 'true' && needs.validate.outputs.selected != '[]'
-    runs-on: ${{ matrix.platformsText == 'linux/arm64' && 'ubuntu-24.04-arm' || needs.validate.outputs.registry == 'true' && 'ubuntu-24.04' || (github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ matrix.platformsText == 'linux/arm64' && 'ubuntu-24.04-arm' || needs.validate.outputs.registry == 'true' && 'ubuntu-24.04' || (github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners-linux'))) && 'lamassau-runners-linux' || 'ubuntu-24.04') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -394,7 +394,7 @@ jobs:
   publish-latest:
     needs: [validate, build]
     if: ${{ !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.publish == 'true' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.validate.outputs.only == 'true')) }}
-    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners-linux'))) && 'lamassau-runners-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 12
     permissions:
       contents: read
@@ -444,7 +444,7 @@ jobs:
           needs.validate.outputs.only != 'true' &&
           (needs.validate.outputs.publish != 'true' || needs.publish-latest.result == 'success') &&
           (needs.build.result == 'success' || (needs.build.result == 'skipped' && (!inputs.build || needs.validate.outputs.reuse == 'true'))) }}
-    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners-linux'))) && 'lamassau-runners-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     environment: ${{ inputs.environment }}
     permissions:
@@ -601,7 +601,7 @@ jobs:
   rollback:
     # Run by hand: the caller passes rollback: true from its workflow_dispatch.
     if: inputs.rollback
-    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners'))) && fromJSON('["self-hosted","linux","x64","lamassau-gaa"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event.repository.private == true && github.event_name != 'pull_request_target' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LAMASSAU_RUNNER_MODE == 'local' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'lamassau-runners-linux'))) && 'lamassau-runners-linux' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     environment: ${{ inputs.environment }}
     permissions:
