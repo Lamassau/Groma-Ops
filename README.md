@@ -60,6 +60,10 @@ Groma binary version and image digests are independent of the workflow tag.
   - release PR preparation (manual or on `main`)
   - Groma apps: build and deploy, the plan on pull requests, and promotion between environments (see [Groma workflows](#groma-workflows))
 
+## Servers
+
+[Servers and backups](infrastructure/README.md) covers creating the production servers and their nightly database backups.
+
 ## Structure
 
 - `.github/workflows/reusable-pr-image-builds.yml`
