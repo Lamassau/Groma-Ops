@@ -19,11 +19,11 @@ permissions:
   contents: read
   pull-requests: read
 concurrency:
-  group: pr-build-${{ github.event.pull_request.number || inputs.pr || github.ref }}${{ (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'lamassau-runners') && '-active' || '-ignored' }}
+  group: pr-build-${{ github.event.pull_request.number || inputs.pr || github.ref }}${{ (github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'lamassau-runners-linux') && '-active' || '-ignored' }}
   cancel-in-progress: true
 jobs:
   build:
-    if: ${{ github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'lamassau-runners' }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'lamassau-runners-linux' }}
     uses: Lamassau/Groma-Ops/.github/workflows/reusable-pr-image-builds.yml@v1
     with:
       base_branch: develop

@@ -20,8 +20,8 @@ Who does what:
 ## Runner selection
 
 GitHub hosts Linux jobs by default. On a private, same-repository pull request,
-add the **lamassau-runners** label to start another run using the
-`self-hosted`, `linux`, `x64`, `lamassau-gaa` pool. Removing it starts a
+add the **lamassau-runners-linux** label to start another run on our own runners,
+which carry that same label and no other. Removing it starts a
 fresh run under the default policy. Forks, public projects and
 `pull_request_target` stay hosted. Native ARM64 and multi-platform builds
 requiring emulation use GitHub infrastructure. Windows jobs retain their own pool.

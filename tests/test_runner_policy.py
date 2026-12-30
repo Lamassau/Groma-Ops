@@ -26,7 +26,7 @@ class RunnerPolicyTest(unittest.TestCase):
 jobs:
   test:
     if: always()
-    runs-on: [self-hosted, linux, x64, lamassau-gaa]
+    runs-on: lamassau-runners-linux
 """
         result = policy['apply'](source)
         self.assertIn('types: [opened, synchronize, labeled, unlabeled]', result)

@@ -21,7 +21,7 @@ def sync(path, labels):
                 print('Skipping public repository',repo)
                 continue
             if labels:
-                gh('label','create','lamassau-runners','--repo',repo,'--color','28699B','--description','Use the local lamassau-gaa pool for eligible PR jobs','--force')
+                gh('label','create','lamassau-runners-linux','--repo',repo,'--color','28699B','--description','Use our own runners for eligible PR jobs','--force')
             old = gh('api',f'repos/{repo}/actions/variables?per_page=100','--paginate','--jq',f'.variables[] | select(.name=="{key}") | .value')
             if old!=mode:
                 gh('variable','set',key,'--body',mode,'-R',repo)
